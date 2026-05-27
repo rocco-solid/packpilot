@@ -5,15 +5,18 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { Toaster } from "@/components/ui/toaster";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ThemeProvider } from "@/components/theme-provider";
+import { AuthGuard } from "@/components/auth-guard";
 import NotFound from "@/pages/not-found";
+import SignInPage from "@/pages/sign-in";
 import TripsPage from "@/pages/trips";
 import TripDetailPage from "@/pages/trip-detail";
 
 function AppRouter() {
   return (
     <Switch>
-      <Route path="/" component={TripsPage} />
-      <Route path="/trips/:id" component={TripDetailPage} />
+      <Route path="/sign-in" component={SignInPage} />
+      <Route path="/" component={() => <AuthGuard><TripsPage /></AuthGuard>} />
+      <Route path="/trips/:id" component={() => <AuthGuard><TripDetailPage /></AuthGuard>} />
       <Route component={NotFound} />
     </Switch>
   );

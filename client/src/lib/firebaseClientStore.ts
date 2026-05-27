@@ -2,7 +2,9 @@ import { initializeApp, type FirebaseApp } from "firebase/app";
 import {
   getAuth,
   onAuthStateChanged,
-  signInAnonymously,
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  signOut as firebaseSignOut,
   type Auth,
   type User,
 } from "firebase/auth";
@@ -54,23 +56,40 @@ function getFirebase() {
   return { db: db!, auth: auth! };
 }
 
+// ── Auth exports ──────────────────────────────────────────────
+export async function signInWithEmail(email: string, password: string) {
+  const { auth } = getFirebase();
+  return signInWithEmailAndPassword(auth, email, password);
+}
+
+export async function signUpWithEmail(email: string, password: string) {
+  const { auth } = getFirebase();
+  return createUserWithEmailAndPassword(auth, email, password);
+}
+
+export async function signOut() {
+  const { auth } = getFirebase();
+  authPromise = null;
+  return firebaseSignOut(auth);
+}
+
+export function onAuthChange(cb: (user: User | null) => void) {
+  const { auth } = getFirebase();
+  return onAuthStateChanged(auth, cb);
+}
+
+// ── Internal helpers ──────────────────────────────────────────
+
 async function currentUser(): Promise<User> {
   if (authPromise) return authPromise;
   const { auth } = getFirebase();
   authPromise = new Promise((resolve, reject) => {
-    const unsub = onAuthStateChanged(auth, async user => {
-      try {
-        if (user) {
-          unsub();
-          resolve(user);
-          return;
-        }
-        const cred = await signInAnonymously(auth);
-        unsub();
-        resolve(cred.user);
-      } catch (err) {
-        unsub();
-        reject(err);
+    const unsub = onAuthStateChanged(auth, user => {
+      unsub();
+      if (user) {
+        resolve(user);
+      } else {
+        reject(new Error("Not authenticated"));
       }
     }, reject);
   });

@@ -2,12 +2,13 @@ import { Link, useLocation } from "wouter";
 import { Logo } from "./logo";
 import { useTheme } from "./theme-provider";
 import { Button } from "@/components/ui/button";
-import { Sun, Moon, LayoutGrid, Compass, Menu } from "lucide-react";
+import { Sun, Moon, LayoutGrid, Compass, Menu, LogOut } from "lucide-react";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { Trip } from "@shared/schema";
 import { tripStatusBadge } from "@/lib/utils-app";
 import { Sheet, SheetContent, SheetTrigger, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { signOut, firebaseClientEnabled } from "@/lib/firebaseClientStore";
 
 function NavLink({ href, active, children, testId, onClick }: {
   href: string; active: boolean; children: React.ReactNode; testId: string; onClick?: () => void;
@@ -81,9 +82,22 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
           })}
       </div>
 
-      <div className="border-t border-sidebar-border p-3 text-[11px] text-muted-foreground flex items-center gap-1.5">
-        <Compass className="size-3.5" />
-        <span>Pack light. Travel well.</span>
+      <div className="border-t border-sidebar-border p-3 space-y-1">
+        <div className="text-[11px] text-muted-foreground flex items-center gap-1.5">
+          <Compass className="size-3.5" />
+          <span>Pack light. Travel well.</span>
+        </div>
+        {firebaseClientEnabled && (
+          <button
+            type="button"
+            onClick={() => { signOut(); if (onNavigate) onNavigate(); }}
+            className="flex items-center gap-1.5 text-[11px] text-muted-foreground hover:text-foreground transition-colors"
+            data-testid="button-sign-out"
+          >
+            <LogOut className="size-3.5" />
+            <span>Sign out</span>
+          </button>
+        )}
       </div>
     </div>
   );
