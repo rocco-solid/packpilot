@@ -1,0 +1,330 @@
+import { initializeApp, type FirebaseApp } from "firebase/app";
+import {
+  getAuth,
+  onAuthStateChanged,
+  signInAnonymously,
+  type Auth,
+  type User,
+} from "firebase/auth";
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  getFirestore,
+  increment,
+  orderBy,
+  query,
+  runTransaction,
+  setDoc,
+  updateDoc,
+  where,
+  type Firestore,
+} from "firebase/firestore";
+import type { Bag, InsertBag, InsertItem, InsertOutfit, InsertTrip, Item, Outfit, Trip } from "@shared/schema";
+
+const firebaseConfig = {
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
+  appId: import.meta.env.VITE_FIREBASE_APP_ID,
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
+};
+
+export const firebaseClientEnabled = Boolean(
+  firebaseConfig.apiKey &&
+  firebaseConfig.authDomain &&
+  firebaseConfig.projectId &&
+  firebaseConfig.appId
+);
+
+let app: FirebaseApp | null = null;
+let db: Firestore | null = null;
+let auth: Auth | null = null;
+let authPromise: Promise<User> | null = null;
+
+function getFirebase() {
+  if (!firebaseClientEnabled) throw new Error("Firebase client config is missing.");
+  if (!app) {
+    app = initializeApp(firebaseConfig);
+    db = getFirestore(app);
+    auth = getAuth(app);
+  }
+  return { db: db!, auth: auth! };
+}
+
+async function currentUser(): Promise<User> {
+  if (authPromise) return authPromise;
+  const { auth } = getFirebase();
+  authPromise = new Promise((resolve, reject) => {
+    const unsub = onAuthStateChanged(auth, async user => {
+      try {
+        if (user) {
+          unsub();
+          resolve(user);
+          return;
+        }
+        const cred = await signInAnonymously(auth);
+        unsub();
+        resolve(cred.user);
+      } catch (err) {
+        unsub();
+        reject(err);
+      }
+    }, reject);
+  });
+  return authPromise;
+}
+
+async function userRoot() {
+  const { db } = getFirebase();
+  const user = await currentUser();
+  return doc(db, "packpilot_users", user.uid);
+}
+
+async function userCollection(name: "trips" | "bags" | "items" | "outfits") {
+  return collection(await userRoot(), name);
+}
+
+function cleanUndefined<T extends Record<string, any>>(value: T): T {
+  return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as T;
+}
+
+function normalizeTrip(value: any): Trip {
+  return {
+    ...value,
+    travelers: typeof value.travelers === "string" ? value.travelers : JSON.stringify(value.travelers ?? []),
+  } as Trip;
+}
+
+function normalizeOutfit(value: any): Outfit {
+  return {
+    ...value,
+    itemIds: typeof value.itemIds === "string" ? value.itemIds : JSON.stringify(value.itemIds ?? []),
+  } as Outfit;
+}
+
+function jsonResponse(data: unknown, status = 200) {
+  return new Response(data == null ? null : JSON.stringify(data), {
+    status,
+    headers: data == null ? undefined : { "Content-Type": "application/json" },
+  });
+}
+
+async function nextId(kind: "trips" | "bags" | "items" | "outfits") {
+  const root = await userRoot();
+  const countersRef = doc(root, "_meta", "counters");
+  const { db } = getFirebase();
+  return runTransaction(db, async tx => {
+    const snap = await tx.get(countersRef);
+    const current = Number(snap.exists() ? snap.data()?.[kind] ?? 0 : 0);
+    const next = current + 1;
+    tx.set(countersRef, { [kind]: increment(1) }, { merge: true });
+    return next;
+  });
+}
+
+async function getTrip(id: number) {
+  const trips = await userCollection("trips");
+  const snap = await getDoc(doc(trips, String(id)));
+  return snap.exists() ? normalizeTrip(snap.data()) : undefined;
+}
+
+async function geocode(destination: string) {
+  const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(destination)}&count=1&language=en&format=json`;
+  const res = await fetch(url);
+  if (!res.ok) return null;
+  const data = await res.json();
+  const first = data.results?.[0];
+  if (!first) return null;
+  return {
+    latitude: first.latitude,
+    longitude: first.longitude,
+    timezone: first.timezone,
+    name: [first.name, first.admin1, first.country].filter(Boolean).join(", "),
+  };
+}
+
+function seasonalFallback(lat: number, _lon: number, start: string, end: string) {
+  const m = new Date(start + "T00:00:00Z").getUTCMonth();
+  const today = new Date(); today.setUTCHours(0, 0, 0, 0);
+  const endD = new Date(end + "T00:00:00Z");
+  const northernHemi = lat >= 0;
+  const isWarmMonth = northernHemi ? (m >= 4 && m <= 9) : (m <= 2 || m >= 10);
+  const tropical = Math.abs(lat) < 25;
+  const tMax = tropical ? 84 : (isWarmMonth ? 76 : 52);
+  const tMin = tropical ? 72 : (isWarmMonth ? 60 : 38);
+  const note = endD < today
+    ? `Trip is outside the live forecast window — showing seasonal averages for reference. Typical highs are around ${tMax}°F with lows around ${tMin}°F for this region and month.`
+    : `Trip is outside the 16-day forecast window — showing seasonal averages. Expect highs around ${tMax}°F and lows around ${tMin}°F for this region and month. Re-check closer to the date for exact forecast.`;
+  return { source: "seasonal-estimate", coverage: { start, end, requestedStart: start, requestedEnd: end }, daily: [], note, seasonal: { tMax, tMin, tropical, isWarmMonth } };
+}
+
+function weatherCodeLabel(code: number): string {
+  const map: Record<number, string> = {
+    0: "Clear", 1: "Mostly clear", 2: "Partly cloudy", 3: "Overcast",
+    45: "Fog", 48: "Freezing fog", 51: "Light drizzle", 53: "Drizzle", 55: "Heavy drizzle",
+    61: "Light rain", 63: "Rain", 65: "Heavy rain", 71: "Light snow", 73: "Snow", 75: "Heavy snow",
+    77: "Snow grains", 80: "Rain showers", 81: "Rain showers", 82: "Violent showers",
+    85: "Snow showers", 86: "Heavy snow showers", 95: "Thunderstorm", 96: "Thunder w/ hail", 99: "Severe thunder",
+  };
+  return map[code] ?? "Mixed";
+}
+
+async function getForecast(lat: number, lon: number, start: string, end: string, tz?: string) {
+  const today = new Date(); today.setUTCHours(0, 0, 0, 0);
+  const startD = new Date(start + "T00:00:00Z");
+  const endD = new Date(end + "T00:00:00Z");
+  const maxAhead = new Date(today); maxAhead.setUTCDate(maxAhead.getUTCDate() + 15);
+  const clipStart = startD < today ? today : startD;
+  const clipEnd = endD > maxAhead ? maxAhead : endD;
+  if (clipEnd < today || clipStart > maxAhead) return seasonalFallback(lat, lon, start, end);
+  const sd = clipStart.toISOString().slice(0, 10);
+  const ed = clipEnd.toISOString().slice(0, 10);
+  const tzParam = tz ? `&timezone=${encodeURIComponent(tz)}` : "&timezone=auto";
+  const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&forecast_days=16${tzParam}`;
+  try {
+    const res = await fetch(url);
+    if (!res.ok) return seasonalFallback(lat, lon, start, end);
+    const data: any = await res.json();
+    const allDaily = (data.daily?.time || []).map((d: string, i: number) => ({
+      date: d,
+      weatherCode: data.daily.weather_code[i],
+      tMax: data.daily.temperature_2m_max[i],
+      tMin: data.daily.temperature_2m_min[i],
+      precipProb: data.daily.precipitation_probability_max[i],
+      windMax: data.daily.wind_speed_10m_max[i],
+      summary: weatherCodeLabel(data.daily.weather_code[i]),
+    }));
+    const daily = allDaily.filter((d: any) => d.date >= sd && d.date <= ed);
+    if (daily.length === 0) return seasonalFallback(lat, lon, start, end);
+    return {
+      source: "open-meteo",
+      coverage: { start: sd, end: ed, requestedStart: start, requestedEnd: end },
+      daily,
+      note: clipStart > startD || clipEnd < endD
+        ? "Partial forecast — showing the trip days currently inside Open-Meteo's 16-day forecast window."
+        : null,
+    };
+  } catch {
+    return seasonalFallback(lat, lon, start, end);
+  }
+}
+
+export async function firebaseQuery(path: string) {
+  const parts = path.split("/").filter(Boolean);
+  if (path === "/api/trips") {
+    const trips = await userCollection("trips");
+    const snap = await getDocs(query(trips, orderBy("id")));
+    return snap.docs.map(d => normalizeTrip(d.data()));
+  }
+  if (parts[0] === "api" && parts[1] === "trips" && parts.length === 3) {
+    const trip = await getTrip(Number(parts[2]));
+    if (!trip) throw new Error("Trip not found");
+    return trip;
+  }
+  if (parts[0] === "api" && parts[1] === "trips" && parts.length === 4) {
+    const tripId = Number(parts[2]);
+    const sub = parts[3];
+    if (sub === "weather") {
+      const trip = await getTrip(tripId);
+      if (!trip) throw new Error("Trip not found");
+      let { latitude, longitude, timezone } = trip;
+      if (latitude == null || longitude == null) {
+        const g = await geocode(trip.destination);
+        if (!g) return { source: "unknown", note: "Could not geocode destination.", daily: [] };
+        latitude = g.latitude; longitude = g.longitude; timezone = g.timezone;
+        await firebaseRequest("PATCH", `/api/trips/${trip.id}`, { latitude, longitude, timezone });
+      }
+      return getForecast(latitude!, longitude!, trip.startDate, trip.endDate, timezone ?? undefined);
+    }
+    const coll = await userCollection(sub as any);
+    const snap = await getDocs(query(coll, where("tripId", "==", tripId), orderBy("id")));
+    const rows = snap.docs.map(d => d.data());
+    return sub === "outfits" ? rows.map(normalizeOutfit) : rows;
+  }
+  throw new Error(`Unsupported Firebase query: ${path}`);
+}
+
+export async function firebaseRequest(method: string, path: string, data?: any): Promise<Response> {
+  const parts = path.split("/").filter(Boolean);
+  if (method === "POST" && path === "/api/uploads") {
+    return jsonResponse({ url: data.dataUrl, storage: "firestore-inline" }, 201);
+  }
+  if (method === "POST" && path === "/api/trips") {
+    const trips = await userCollection("trips");
+    const id = await nextId("trips");
+    let payload: InsertTrip = { ...data };
+    if ((payload.latitude == null || payload.longitude == null) && payload.destination) {
+      const g = await geocode(payload.destination);
+      if (g) payload = { ...payload, latitude: g.latitude, longitude: g.longitude, timezone: g.timezone } as InsertTrip;
+    }
+    const trip = normalizeTrip(cleanUndefined({ id, ...payload }));
+    await setDoc(doc(trips, String(id)), trip as any);
+    return jsonResponse(trip, 201);
+  }
+  if (method === "POST" && ["/api/bags", "/api/items", "/api/outfits"].includes(path)) {
+    const kind = path.slice("/api/".length) as "bags" | "items" | "outfits";
+    const coll = await userCollection(kind);
+    const id = await nextId(kind);
+    const row = kind === "outfits" ? normalizeOutfit(cleanUndefined({ id, ...data })) : cleanUndefined({ id, ...data });
+    await setDoc(doc(coll, String(id)), row as any);
+    return jsonResponse(row, 201);
+  }
+  if (parts[0] === "api" && parts[1] === "trips" && parts[2]) {
+    const id = Number(parts[2]);
+    const trips = await userCollection("trips");
+    if (method === "PATCH") {
+      let patch = cleanUndefined({ ...data });
+      if ((patch.destination || patch.startDate || patch.endDate) && (patch.latitude == null || patch.longitude == null)) {
+        const existing = await getTrip(id);
+        const g = await geocode(patch.destination ?? existing?.destination ?? "");
+        if (g) patch = { ...patch, latitude: g.latitude, longitude: g.longitude, timezone: g.timezone };
+      }
+      await updateDoc(doc(trips, String(id)), patch);
+      const updated = await getTrip(id);
+      return jsonResponse(updated);
+    }
+    if (method === "DELETE") {
+      await Promise.all([
+        deleteWhere("bags", "tripId", id),
+        deleteWhere("items", "tripId", id),
+        deleteWhere("outfits", "tripId", id),
+      ]);
+      await deleteDoc(doc(trips, String(id)));
+      return jsonResponse(null, 204);
+    }
+  }
+  for (const kind of ["bags", "items", "outfits"] as const) {
+    if (parts[0] === "api" && parts[1] === kind && parts[2]) {
+      const id = Number(parts[2]);
+      const coll = await userCollection(kind);
+      const ref = doc(coll, String(id));
+      if (method === "PATCH") {
+        await updateDoc(ref, cleanUndefined({ ...data }));
+        const snap = await getDoc(ref);
+        const row = kind === "outfits" ? normalizeOutfit(snap.data()) : snap.data();
+        return jsonResponse(row);
+      }
+      if (method === "DELETE") {
+        if (kind === "bags") await unassignBag(id);
+        await deleteDoc(ref);
+        return jsonResponse(null, 204);
+      }
+    }
+  }
+  throw new Error(`Unsupported Firebase request: ${method} ${path}`);
+}
+
+async function deleteWhere(kind: "bags" | "items" | "outfits", field: string, value: number) {
+  const coll = await userCollection(kind);
+  const snap = await getDocs(query(coll, where(field, "==", value)));
+  await Promise.all(snap.docs.map(d => deleteDoc(d.ref)));
+}
+
+async function unassignBag(bagId: number) {
+  const items = await userCollection("items");
+  const snap = await getDocs(query(items, where("bagId", "==", bagId)));
+  await Promise.all(snap.docs.map(d => updateDoc(d.ref, { bagId: null })));
+}
