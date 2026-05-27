@@ -22,6 +22,7 @@ import {
   setDoc,
   updateDoc,
   where,
+  writeBatch,
   type Firestore,
 } from "firebase/firestore";
 import type { Bag, InsertBag, InsertItem, InsertOutfit, InsertTrip, Item, Outfit, Trip } from "@shared/schema";
@@ -346,4 +347,188 @@ async function unassignBag(bagId: number) {
   const items = await userCollection("items");
   const snap = await getDocs(query(items, where("bagId", "==", bagId)));
   await Promise.all(snap.docs.map(d => updateDoc(d.ref, { bagId: null })));
+}
+
+// ── Migration import ─────────────────────────────────────────
+// Accepts a "packpilot-migration-v1" JSON payload and writes it into the
+// signed-in user's Firestore namespace. IDs in the payload are treated as
+// arbitrary handles and remapped to fresh IDs allocated from the user's
+// counter, so importing into a namespace that already has data does not
+// clobber existing rows. Relationships (trip→bag, trip→item, bag→item,
+// outfit→items) are rewritten using the remapped IDs.
+
+export interface MigrationPreview {
+  trips: number;
+  bags: number;
+  items: number;
+  outfits: number;
+}
+
+export interface MigrationFile {
+  format: string;
+  data: {
+    trips?: any[];
+    bags?: any[];
+    items?: any[];
+    outfits?: any[];
+  };
+}
+
+export const MIGRATION_FORMAT = "packpilot-migration-v1";
+
+export function parseMigrationFile(raw: unknown): MigrationFile {
+  if (!raw || typeof raw !== "object") {
+    throw new Error("Import file is not a JSON object.");
+  }
+  const obj = raw as Record<string, any>;
+  if (obj.format !== MIGRATION_FORMAT) {
+    throw new Error(`Unsupported format: expected "${MIGRATION_FORMAT}", got "${obj.format ?? "unknown"}".`);
+  }
+  if (!obj.data || typeof obj.data !== "object") {
+    throw new Error("Missing data section.");
+  }
+  for (const key of ["trips", "bags", "items", "outfits"] as const) {
+    const arr = obj.data[key];
+    if (arr !== undefined && !Array.isArray(arr)) {
+      throw new Error(`data.${key} must be an array.`);
+    }
+  }
+  return { format: obj.format, data: obj.data };
+}
+
+export function previewMigration(file: MigrationFile): MigrationPreview {
+  return {
+    trips: file.data.trips?.length ?? 0,
+    bags: file.data.bags?.length ?? 0,
+    items: file.data.items?.length ?? 0,
+    outfits: file.data.outfits?.length ?? 0,
+  };
+}
+
+async function allocateIds(kind: "trips" | "bags" | "items" | "outfits", count: number): Promise<number[]> {
+  if (count <= 0) return [];
+  const root = await userRoot();
+  const countersRef = doc(root, "_meta", "counters");
+  const { db } = getFirebase();
+  return runTransaction(db, async tx => {
+    const snap = await tx.get(countersRef);
+    const current = Number(snap.exists() ? snap.data()?.[kind] ?? 0 : 0);
+    const ids: number[] = [];
+    for (let i = 1; i <= count; i++) ids.push(current + i);
+    tx.set(countersRef, { [kind]: increment(count) }, { merge: true });
+    return ids;
+  });
+}
+
+export async function importMigration(file: MigrationFile): Promise<MigrationPreview> {
+  const { db } = getFirebase();
+  const root = await userRoot();
+
+  const tripsIn = file.data.trips ?? [];
+  const bagsIn = file.data.bags ?? [];
+  const itemsIn = file.data.items ?? [];
+  const outfitsIn = file.data.outfits ?? [];
+
+  // Allocate fresh IDs first so we can rewrite relationships before writes.
+  const tripIds = await allocateIds("trips", tripsIn.length);
+  const bagIds = await allocateIds("bags", bagsIn.length);
+  const itemIds = await allocateIds("items", itemsIn.length);
+  const outfitIds = await allocateIds("outfits", outfitsIn.length);
+
+  const tripIdMap = new Map<number, number>();
+  tripsIn.forEach((t, i) => tripIdMap.set(Number(t.id), tripIds[i]));
+  const bagIdMap = new Map<number, number>();
+  bagsIn.forEach((b, i) => bagIdMap.set(Number(b.id), bagIds[i]));
+  const itemIdMap = new Map<number, number>();
+  itemsIn.forEach((it, i) => itemIdMap.set(Number(it.id), itemIds[i]));
+
+  // Firestore batches max out at 500 ops; chunk writes accordingly.
+  const writes: Array<{ kind: "trips" | "bags" | "items" | "outfits"; id: number; data: any }> = [];
+
+  tripsIn.forEach((t, i) => {
+    const { id: _ignore, ...rest } = t;
+    writes.push({
+      kind: "trips",
+      id: tripIds[i],
+      data: normalizeTrip(cleanUndefined({ ...rest, id: tripIds[i] })),
+    });
+  });
+
+  bagsIn.forEach((b, i) => {
+    const { id: _ignore, tripId, ...rest } = b;
+    const mappedTrip = tripIdMap.get(Number(tripId));
+    if (mappedTrip == null) {
+      throw new Error(`Bag "${b.name ?? b.id}" references unknown tripId ${tripId}.`);
+    }
+    writes.push({
+      kind: "bags",
+      id: bagIds[i],
+      data: cleanUndefined({ ...rest, id: bagIds[i], tripId: mappedTrip }),
+    });
+  });
+
+  itemsIn.forEach((it, i) => {
+    const { id: _ignore, tripId, bagId, ...rest } = it;
+    const mappedTrip = tripIdMap.get(Number(tripId));
+    if (mappedTrip == null) {
+      throw new Error(`Item "${it.name ?? it.id}" references unknown tripId ${tripId}.`);
+    }
+    const mappedBag = bagId == null ? null : bagIdMap.get(Number(bagId));
+    if (bagId != null && mappedBag == null) {
+      // Unknown bag reference — drop the assignment rather than fail import.
+      writes.push({
+        kind: "items",
+        id: itemIds[i],
+        data: cleanUndefined({ ...rest, id: itemIds[i], tripId: mappedTrip, bagId: null }),
+      });
+      return;
+    }
+    writes.push({
+      kind: "items",
+      id: itemIds[i],
+      data: cleanUndefined({ ...rest, id: itemIds[i], tripId: mappedTrip, bagId: mappedBag ?? null }),
+    });
+  });
+
+  outfitsIn.forEach((o, i) => {
+    const { id: _ignore, tripId, itemIds: outfitItemIds, ...rest } = o;
+    const mappedTrip = tripIdMap.get(Number(tripId));
+    if (mappedTrip == null) {
+      throw new Error(`Outfit "${o.name ?? o.id}" references unknown tripId ${tripId}.`);
+    }
+    const rawIds: number[] = Array.isArray(outfitItemIds)
+      ? outfitItemIds
+      : (typeof outfitItemIds === "string" ? JSON.parse(outfitItemIds || "[]") : []);
+    const remapped = rawIds
+      .map((n: number) => itemIdMap.get(Number(n)))
+      .filter((n): n is number => typeof n === "number");
+    writes.push({
+      kind: "outfits",
+      id: outfitIds[i],
+      data: normalizeOutfit(cleanUndefined({ ...rest, id: outfitIds[i], tripId: mappedTrip, itemIds: remapped })),
+    });
+  });
+
+  const collMap = {
+    trips: collection(root, "trips"),
+    bags: collection(root, "bags"),
+    items: collection(root, "items"),
+    outfits: collection(root, "outfits"),
+  };
+
+  const CHUNK = 400;
+  for (let i = 0; i < writes.length; i += CHUNK) {
+    const batch = writeBatch(db);
+    for (const w of writes.slice(i, i + CHUNK)) {
+      batch.set(doc(collMap[w.kind], String(w.id)), w.data);
+    }
+    await batch.commit();
+  }
+
+  return {
+    trips: tripsIn.length,
+    bags: bagsIn.length,
+    items: itemsIn.length,
+    outfits: outfitsIn.length,
+  };
 }
