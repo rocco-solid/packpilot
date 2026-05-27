@@ -10,6 +10,8 @@ import {
   AlertDialogTitle, AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { NewTripDialog } from "@/components/new-trip-dialog";
+import { ImportMigrationDialog } from "@/components/import-migration-dialog";
+import { firebaseClientEnabled } from "@/lib/firebaseClientStore";
 import { WeatherSummary } from "@/components/weather-summary";
 import { formatDateRange, dayCount, tripStatusBadge, parseTravelers } from "@/lib/utils-app";
 import { apiRequest, queryClient } from "@/lib/queryClient";
@@ -38,7 +40,12 @@ export default function TripsPage() {
     <AppShell
       title="Trips"
       subtitle="Plan, pack, go."
-      actions={<NewTripDialog />}
+      actions={
+        <div className="flex items-center gap-2">
+          {firebaseClientEnabled && <ImportMigrationDialog />}
+          <NewTripDialog />
+        </div>
+      }
     >
       <div className="px-4 md:px-8 py-6 md:py-8 max-w-6xl">
         <div className="mb-6 md:mb-8">
