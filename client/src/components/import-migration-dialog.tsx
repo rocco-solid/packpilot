@@ -66,11 +66,34 @@ export function ImportMigrationDialog({ trigger }: Props) {
       return importMigration(file);
     },
     onSuccess: (result) => {
+      // Invalidate the top-level trips list and every per-trip
+      // subcollection we just populated, so the trip detail page
+      // refetches bags/items/outfits next time it opens.
       queryClient.invalidateQueries({ queryKey: ["/api/trips"] });
+      for (const newId of Object.values(result.tripIdMap)) {
+        queryClient.invalidateQueries({ queryKey: ["/api/trips", Number(newId)] });
+        queryClient.invalidateQueries({ queryKey: ["/api/trips", Number(newId), "bags"] });
+        queryClient.invalidateQueries({ queryKey: ["/api/trips", Number(newId), "items"] });
+        queryClient.invalidateQueries({ queryKey: ["/api/trips", Number(newId), "outfits"] });
+      }
+
+      const v = result.verified;
+      const e = result.expected;
+      const fmt = (label: string, got: number, want: number) =>
+        `${got} ${label}${got === 1 ? "" : "s"}${got === want ? "" : ` (expected ${want})`}`;
+      const mismatch =
+        v.trips !== e.trips || v.bags !== e.bags || v.items !== e.items || v.outfits !== e.outfits;
+
       toast({
-        title: "Import complete",
-        description: `Imported ${result.trips} trip${result.trips === 1 ? "" : "s"}, ${result.bags} bag${result.bags === 1 ? "" : "s"}, ${result.items} item${result.items === 1 ? "" : "s"}, ${result.outfits} outfit${result.outfits === 1 ? "" : "s"}.`,
+        title: mismatch ? "Import finished with warnings" : "Import complete",
+        description:
+          `Verified ${fmt("trip", v.trips, e.trips)}, ${fmt("bag", v.bags, e.bags)}, ${fmt("item", v.items, e.items)}, ${fmt("outfit", v.outfits, e.outfits)}.` +
+          (mismatch ? " Check the browser console for details." : ""),
+        variant: mismatch ? "destructive" : undefined,
       });
+      if (mismatch) {
+        console.warn("[import] verification mismatch", { expected: e, written: result.written, verified: v });
+      }
       reset();
       setOpen(false);
     },
