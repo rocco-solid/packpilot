@@ -260,8 +260,12 @@ export async function firebaseQuery(path: string) {
       return getForecast(latitude!, longitude!, trip.startDate, trip.endDate, timezone ?? undefined);
     }
     const coll = await userCollection(sub as any);
-    const snap = await getDocs(query(coll, where("tripId", "==", tripId), orderBy("id")));
-    const rows = snap.docs.map(d => d.data());
+    // Equality filter + orderBy on a different field would require a
+    // composite Firestore index. We sort client-side instead so the app
+    // works on the default (free) Firestore setup without manual index
+    // configuration.
+    const snap = await getDocs(query(coll, where("tripId", "==", tripId)));
+    const rows = snap.docs.map(d => d.data()).sort((a: any, b: any) => Number(a.id) - Number(b.id));
     return sub === "outfits" ? rows.map(normalizeOutfit) : rows;
   }
   throw new Error(`Unsupported Firebase query: ${path}`);
@@ -420,7 +424,16 @@ async function allocateIds(kind: "trips" | "bags" | "items" | "outfits", count: 
   });
 }
 
-export async function importMigration(file: MigrationFile): Promise<MigrationPreview> {
+export interface MigrationImportResult extends MigrationPreview {
+  expected: MigrationPreview;
+  written: MigrationPreview;
+  verified: MigrationPreview;
+  tripIdMap: Record<number, number>;
+  bagIdMap: Record<number, number>;
+  itemIdMap: Record<number, number>;
+}
+
+export async function importMigration(file: MigrationFile): Promise<MigrationImportResult> {
   const { db } = getFirebase();
   const root = await userRoot();
 
@@ -516,19 +529,68 @@ export async function importMigration(file: MigrationFile): Promise<MigrationPre
     outfits: collection(root, "outfits"),
   };
 
+  const written: MigrationPreview = { trips: 0, bags: 0, items: 0, outfits: 0 };
+
   const CHUNK = 400;
   for (let i = 0; i < writes.length; i += CHUNK) {
+    const slice = writes.slice(i, i + CHUNK);
     const batch = writeBatch(db);
-    for (const w of writes.slice(i, i + CHUNK)) {
+    for (const w of slice) {
       batch.set(doc(collMap[w.kind], String(w.id)), w.data);
     }
-    await batch.commit();
+    try {
+      await batch.commit();
+    } catch (e: any) {
+      const msg = e?.message ?? String(e);
+      throw new Error(
+        `Firestore batch ${i / CHUNK + 1} failed after writing ${written.trips} trips, ${written.bags} bags, ${written.items} items, ${written.outfits} outfits. ` +
+        `Underlying error: ${msg}`
+      );
+    }
+    for (const w of slice) written[w.kind] += 1;
   }
 
-  return {
+  // Verify by reading back the trip(s) we just wrote. This catches the
+  // case where the writes succeeded but the read path (or a missing
+  // index, or a rules misconfiguration) can't see the data, surfacing
+  // the problem immediately instead of leaving the user with a trip
+  // that mysteriously has no bags or items.
+  const verified: MigrationPreview = { trips: 0, bags: 0, items: 0, outfits: 0 };
+  try {
+    for (const newTripId of tripIds) {
+      const tripSnap = await getDoc(doc(collMap.trips, String(newTripId)));
+      if (tripSnap.exists()) verified.trips += 1;
+      const [bagsSnap, itemsSnap, outfitsSnap] = await Promise.all([
+        getDocs(query(collMap.bags, where("tripId", "==", newTripId))),
+        getDocs(query(collMap.items, where("tripId", "==", newTripId))),
+        getDocs(query(collMap.outfits, where("tripId", "==", newTripId))),
+      ]);
+      verified.bags += bagsSnap.size;
+      verified.items += itemsSnap.size;
+      verified.outfits += outfitsSnap.size;
+    }
+  } catch (e: any) {
+    throw new Error(
+      `Import wrote ${written.trips} trips, ${written.bags} bags, ${written.items} items, ${written.outfits} outfits, ` +
+      `but verification read-back failed: ${e?.message ?? String(e)}. ` +
+      `The data may still be present — try reloading the trip.`
+    );
+  }
+
+  const expected: MigrationPreview = {
     trips: tripsIn.length,
     bags: bagsIn.length,
     items: itemsIn.length,
     outfits: outfitsIn.length,
+  };
+
+  return {
+    ...verified,
+    expected,
+    written,
+    verified,
+    tripIdMap: Object.fromEntries(tripIdMap),
+    bagIdMap: Object.fromEntries(bagIdMap),
+    itemIdMap: Object.fromEntries(itemIdMap),
   };
 }
